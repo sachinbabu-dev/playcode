@@ -1,10 +1,39 @@
+import { useMemo } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { javascript } from '@codemirror/lang-javascript'
 import { python } from '@codemirror/lang-python'
 import { oneDark } from '@codemirror/theme-one-dark'
-import { EditorView } from '@codemirror/view'
+import { EditorView, keymap } from '@codemirror/view'
 import { jsCompletions, pyCompletions } from '../utils/completions'
+import { formatPython } from '../utils/python-formatter'
 import './Editor.css'
+
+async function formatDocument(view, language) {
+  const code = view.state.doc.toString()
+  try {
+    let formatted
+    if (language === 'javascript') {
+      const [{ format }, prettierBabel, prettierEstree] = await Promise.all([
+        import('prettier/standalone'),
+        import('prettier/plugins/babel'),
+        import('prettier/plugins/estree'),
+      ])
+      formatted = await format(code, {
+        parser: 'babel',
+        plugins: [prettierBabel.default, prettierEstree.default],
+        semi: false,
+        singleQuote: true,
+        tabWidth: 2,
+      })
+    } else {
+      formatted = formatPython(code)
+    }
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: formatted } })
+  } catch (e) {
+    console.error('Format failed:', e)
+  }
+  return true
+}
 
 const customTheme = EditorView.theme({
   '&': {
@@ -28,11 +57,12 @@ const customTheme = EditorView.theme({
 })
 
 export default function Editor({ language, value, onChange }) {
-  const extensions = [
+  const extensions = useMemo(() => [
     language === 'javascript' ? javascript({ jsx: false }) : python(),
     language === 'javascript' ? jsCompletions() : pyCompletions(),
     customTheme,
-  ]
+    keymap.of([{ key: 'Ctrl-Shift-x', run: (view) => formatDocument(view, language) }]),
+  ], [language])
 
   return (
     <div className="editor-wrapper">

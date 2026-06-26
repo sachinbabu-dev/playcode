@@ -122,6 +122,9 @@ function transpilePythonToJS(code) {
   js = js.replace(/\bFalse\b/g, 'false')
   js = js.replace(/\bNone\b/g, 'null')
 
+  // 'not in' must be handled before 'not' is replaced
+  js = js.replace(/\b(\w+)\s+not\s+in\s+(\w+)/g, '!__py_in__($2, $1)')
+
   // Replace Python 'and'/'or'/'not' with JS equivalents
   js = js.replace(/\band\b/g, '&&')
   js = js.replace(/\bor\b/g, '||')
@@ -137,6 +140,23 @@ function transpilePythonToJS(code) {
     return '`' + converted + '`'
   })
 
+  // set() / set([...]) → new Set()
+  js = js.replace(/\bset\s*\(\s*\)/g, 'new Set()')
+  js = js.replace(/\bset\s*\((\[[^\]]*\])\)/g, 'new Set($1)')
+
+  // pass → empty (remove the line)
+  js = js.replace(/^\s*pass\s*$/gm, '')
+
+  // dict.get(key, default) → (dict[key] ?? default)
+  js = js.replace(/(\w+)\.get\(([^,)]+),\s*([^)]+)\)/g, '($1[$2] ?? $3)')
+  // dict.get(key) → (dict[key] ?? null)
+  js = js.replace(/(\w+)\.get\(([^)]+)\)/g, '($1[$2] ?? null)')
+
+  // dict common methods
+  js = js.replace(/(\w+)\.keys\(\)/g, 'Object.keys($1)')
+  js = js.replace(/(\w+)\.values\(\)/g, 'Object.values($1)')
+  js = js.replace(/(\w+)\.items\(\)/g, 'Object.entries($1)')
+
   // .append( -> .push(
   js = js.replace(/\.append\s*\(/g, '.push(')
   // len(x) -> x.length
@@ -148,8 +168,23 @@ function transpilePythonToJS(code) {
   // enumerate(x) -> entries with integer index
   js = js.replace(/\benumerate\s*\(([^)]+)\)/g, '$1.map((v,i)=>[i,v])')
 
-  // Python def -> JS function
-  js = js.replace(/^(\s*)def\s+(\w+)\s*\(([^)]*)\)\s*:/gm, '$1function $2($3) {')
+  // Variable annotations: x: Type = val → x = val, x: Type → (drop)
+  js = js.replace(/^(\s*)(\w+)\s*:\s*[A-Za-z][\w\[\]|., ]*\s*=\s*/gm, '$1$2 = ')
+  js = js.replace(/^(\s*)(\w+)\s*:\s*[A-Za-z][\w\[\]|., ]*\s*$/gm, '')
+
+  // Python def -> JS function (strip param type annotations and return type)
+  js = js.replace(
+    /^(\s*)def\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:/gm,
+    (_, indent, name, params) => {
+      const clean = params.split(',').map(p => {
+        p = p.trim()
+        p = p.replace(/^(\*{0,2}\w+)\s*:\s*[^=]+?(\s*=\s*)/, '$1$2')
+        p = p.replace(/^(\*{0,2}\w+)\s*:\s*.+$/, '$1')
+        return p
+      }).join(', ')
+      return `${indent}function ${name}(${clean}) {`
+    }
+  )
 
   // Python class -> JS class
   js = js.replace(/^(\s*)class\s+(\w+)\s*:/gm, '$1class $2 {')
@@ -168,8 +203,26 @@ function transpilePythonToJS(code) {
     return `${indent}for (const ${jsVar} of ${iter}) {`
   })
 
+  // After for-loop conversion, remaining 'in' is a membership test
+  js = js.replace(/\b(\w+)\s+in\s+(\w+)/g, '__py_in__($2, $1)')
+
   // Handle indentation-based block endings by inserting closing braces
   js = addClosingBraces(js)
+
+  // sorted(x) → __py_sorted__(x)
+  js = js.replace(/\bsorted\s*\(/g, '__py_sorted__(')
+
+  // Deep equality for any two expressions containing __py_sorted__ or list/dict literals
+  js = js.replace(/(__py_sorted__\([^)]+\))\s*==\s*(__py_sorted__\([^)]+\))/g,
+    'JSON.stringify($1) === JSON.stringify($2)')
+  js = js.replace(/(__py_sorted__\([^)]+\))\s*!=\s*(__py_sorted__\([^)]+\))/g,
+    'JSON.stringify($1) !== JSON.stringify($2)')
+
+  const preamble = [
+    `function __py_in__(c,x){return c instanceof Set?c.has(x):Array.isArray(c)?c.includes(x):Object.prototype.hasOwnProperty.call(c,x)}`,
+    `function __py_sorted__(x){const a=typeof x==='string'?x.split(''):Array.isArray(x)?[...x]:[...x];return a.sort((a,b)=>typeof a==='number'&&typeof b==='number'?a-b:String(a)<String(b)?-1:String(a)>String(b)?1:0)}`,
+  ].join('\n') + '\n'
+  js = preamble + js
 
   // Python list/dict equality: x == [...] or x == {...} -> deep compare via JSON
   js = js.replace(/(\w+)\s*==\s*(\[[\s\S]*?\]|\{[\s\S]*?\})/g,
